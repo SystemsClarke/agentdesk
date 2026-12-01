@@ -26,6 +26,19 @@ shape and the writing rules (the agent prompt lives there, in `src/kinds.rs`, no
   by a hash of its text and the server finds that block in the packet (so a revised packet cannot run an old command, and a finished one
   runs nothing). At most four run at once. The page's colours are the window's saved theme (the same palette, as CSS variables). The page
   needs the core running (it serves the console): after an upgrade, restart the core.
+- **Answering from another page** (`call()` in `src/web.rs`): a local page that holds the console's key (the Deck) answers questions with
+  `POST /api/<request>` and a JSON body, behind the same key cookie, Host and Origin checks. A success is `{"ok": true, ...}`; a refusal is
+  `{"error": "..."}` with status 200, and a request this build does not have answers `unknown request: <name>`.
+  - `reply` `{thread_id, body}`: John's answer (`ui:reply`). A blank body is refused before anything is written (`body must not be blank`),
+    so `{"thread_id": 0, "body": ""}` is a safe probe for support. On a packet or a permission question the text is a note and the question
+    stays open, as in the window and in Slack; the reply says which with `noted` and `kind`. The asking agent is woken by the supervisor's
+    pass over John's replies, as after a reply typed in the window.
+  - `close` `{thread_id}`: closes a question without answering (`ui:close`); `closed` is false when it was not a live question.
+  - `thread` `{thread_id}`: the thread and its messages (`ui:thread`). It writes nothing.
+  - `permission_approve` and `permission_reject` `{thread_id}` or `{id}`: what `Alt+A` and `Alt+D` do in the window (`permissions::decide`);
+    the reply carries the `proposal` as decided. Approving writes the rule to `settings.json`, so the key is as good as John's keyboard.
+  - The console's own page uses the rest: `core`, `update`, `open_questions`, `status`, `job_list`, `concierge`, `governor`,
+    `governor_enforce`, `session_list`, `log_tail`, `identity_list`, `identity_create`, `identity_start`, `identity_stop`, `identity_forget`.
 - **Packet in the window** (`src/tui/`): the reader still draws the packet's steps live at the bottom, above the reply box (where the reader
   opens, so they stay in view as ticks add messages). `Alt+Up/Down` move the cursor, `Alt+T` ticks or un-ticks the step (what is in
   the reply box becomes its note), `Alt+V` cycles a choice step's options (and ticks it), `Alt+D` finishes the packet (it asks first and

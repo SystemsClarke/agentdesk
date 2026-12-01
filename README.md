@@ -49,6 +49,9 @@ ops console that opens in the browser (`Alt+O`, or `agentdesk packet <id>`), whe
 it. The window can do the same (`Alt+T`, `Alt+V`, `Alt+D`). Each tick wakes the agent, and the agent revises the packet with `update_question`. Agents get the shape and the
 writing rules from `question_help`. Design and status: `docs/question-types.md`.
 
+Another local page can answer for John through the ops console: `POST /api/reply`, `close`, `thread`, `permission_approve` and
+`permission_reject`, behind the console's key (`docs/question-types.md`, "Answering from another page").
+
 ## How it works
 
 One binary, no resident core: the window, the MCP server (one per Claude Code session) and the hooks each open the same SQLite
