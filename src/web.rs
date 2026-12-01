@@ -5,7 +5,7 @@
 //! Plain HTTP/1.1 over a `TcpListener`, one request per connection; `/events/stream` (the event log as Server-Sent Events) keeps its
 //! connection open.
 
-use crate::{db::Db, identity::Caller, kinds, packet_page, paths, ui_api, update};
+use crate::{db::Db, identity::Caller, kinds, packet_page, paths, permissions, ui_api, update};
 use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -440,7 +440,52 @@ fn packet_route(r: &Request, rest: &str) -> Reply {
     }
 }
 
+/// `thread_id` (or any whole number) of a request's arguments.
+fn int(a: &Value, k: &str) -> anyhow::Result<i64> {
+    match a.get(k).and_then(Value::as_i64) {
+        Some(n) => Ok(n),
+        None => crate::db::err(format!("{k} is required")),
+    }
+}
+
+/// `POST /api/reply`: John's answer from a page that holds the key. A blank body is refused before anything is read or written. On a
+/// packet or a permission question his text is a note, as it is in the window and in Slack: the answer there is Finish, or approve / reject.
+/// The asking agent is woken by the supervisor's own pass over John's replies, the same as after a reply typed in the window.
+fn reply(db: &Db, c: &Caller, a: &Value) -> anyhow::Result<Value> {
+    let body = a.get("body").and_then(Value::as_str).unwrap_or("");
+    if body.trim().is_empty() {
+        return crate::db::err("body must not be blank");
+    }
+    let tid = int(a, "thread_id")?;
+    let kind = kinds::kind_of(db, tid)?;
+    if matches!(kind, kinds::PACKET | kinds::PERMISSION) {
+        return Ok(json!({"ok": true, "message_id": kinds::note(db, tid, body)?, "noted": true, "kind": kind}));
+    }
+    let mut done = ui_api::call(db, c, "ui:reply", a)?;
+    done["noted"] = json!(false);
+    done["kind"] = json!(kind);
+    Ok(done)
+}
+
+/// `POST /api/permission_approve|permission_reject`: what Alt+A and Alt+D do in the window (`permissions::decide`), for the proposal named
+/// by `id` or by its question's `thread_id`. The key is what makes this John: `ui:permission_decide` refuses every caller with a harness.
+fn decide(db: &Db, a: &Value, approve: bool) -> anyhow::Result<Value> {
+    let id = match a.get("id").and_then(Value::as_i64) {
+        Some(id) => id,
+        None => {
+            let tid = int(a, "thread_id")?;
+            match db.scalar_i64("SELECT id FROM permission_proposals WHERE thread_id=:t ORDER BY id DESC LIMIT 1", &[(":t", &tid)])? {
+                Some(id) => id,
+                None => return crate::db::err(format!("thread {tid} is not a permission question")),
+            }
+        }
+    };
+    Ok(json!({"ok": true, "proposal": permissions::decide(db, id, approve)?}))
+}
+
 /// The requests the console's page needs, answered by the same objects as the window's. It is `web`, not John: no session, no identity.
+/// The exceptions are the requests another local page (the Deck) answers questions with: `reply`, `close`, `permission_approve` and
+/// `permission_reject` act as John, because only John's browser holds the key.
 fn call(op: &str, args: &Value, started: &str) -> String {
     let doc = (|| -> anyhow::Result<Value> {
         let db = Db::open(&paths::db_path())?;
@@ -453,6 +498,13 @@ fn call(op: &str, args: &Value, started: &str) -> String {
             ),
             "update" => ui_api::call(&db, &c, "ui:update", args),
             "open_questions" => ui_api::call(&db, &c, "open_questions", &json!({})),
+            "reply" => reply(&db, &c, args),
+            "close" => ui_api::call(&db, &c, "ui:close", args),
+            "thread" => ui_api::call(&db, &c, "ui:thread", args).map(|mut t| {
+                t["ok"] = json!(true);
+                t
+            }),
+            "permission_approve" | "permission_reject" => decide(&db, args, op == "permission_approve"),
             "status" | "job_list" | "concierge" | "governor" | "governor_enforce" | "session_list" | "log_tail" | "identity_list" | "identity_create" | "identity_start"
             | "identity_stop" | "identity_forget" => ui_api::call(&db, &c, op, args),
             _ => crate::db::err(format!("unknown request: {op}")),
@@ -528,6 +580,82 @@ mod tests {
         assert_eq!(go(&req("POST", &format!("{page}/step"), Some("application/json"), json!({"step": "run-1", "done": false}), true)).0, 400, "a finished packet is not changed");
         drop(e);
     }
+    #[test]
+    fn john_answers_closes_reads_and_decides_from_another_page_and_the_door_is_locked() {
+        let e = Env::new();
+        let db = Db::open(&paths::db_path()).unwrap();
+        db.init().unwrap();
+        let c = Caller { session_id: Some("s".into()), env_author: None, cwd: None, harness: Some("claude-code".into()), pid: 1 };
+        let api = |op: &str, body: Value| {
+            let (s, text) = go(&req("POST", &format!("/api/{op}"), Some("application/json"), body, true));
+            assert_eq!(s, 200, "{text}");
+            serde_json::from_str::<Value>(&text).unwrap()
+        };
+        let status = |tid: i64| db.get_thread(tid).unwrap()["thread"]["status"].as_str().unwrap().to_string();
+        let count = |tid: i64| db.get_thread(tid).unwrap()["messages"].as_array().unwrap().len();
+        let q = db.start_thread("question", "Ship?", "builder", "agent", "Ship it?", None, None).unwrap();
+
+        for op in ["reply", "close", "thread", "permission_approve", "permission_reject"] {
+            assert_eq!(go(&req("POST", &format!("/api/{op}"), Some("application/json"), json!({"thread_id": q, "body": "yes"}), false)).0, 401, "no key, no {op}");
+        }
+        assert_eq!((status(q), count(q)), ("open".to_string(), 1), "a refused request changed nothing");
+
+        // the Deck's probe: supported, and refused before any write
+        let events = db.max_event_seq();
+        let probe = api("reply", json!({"thread_id": 0, "body": ""}));
+        assert_eq!(probe["error"], "body must not be blank", "{probe}");
+        assert_eq!(api("reply", json!({"thread_id": q, "body": "  \n"}))["error"], "body must not be blank");
+        assert!(api("reply", json!({"body": "yes"}))["error"].as_str().unwrap().contains("thread_id is required"));
+        assert!(api("reply", json!({"thread_id": 99999, "body": "yes"}))["error"].as_str().unwrap().contains("no such thread"));
+        assert_eq!((status(q), count(q), db.max_event_seq()), ("open".to_string(), 1, events), "a refused reply wrote nothing");
+
+        let read = api("thread", json!({"thread_id": q}));
+        assert!(read["ok"] == true && read["thread"]["subject"] == "Ship?" && read["messages"].as_array().unwrap().len() == 1, "{read}");
+        assert_eq!(db.max_event_seq(), events, "reading a thread writes nothing");
+        assert!(api("thread", json!({"thread_id": 99999}))["error"].as_str().unwrap().contains("no such thread"));
+
+        let done = api("reply", json!({"thread_id": q, "body": "Yes, ship it."}));
+        assert!(done["ok"] == true && done["message_id"].is_i64() && done["noted"] == false, "{done}");
+        let t = db.get_thread(q).unwrap();
+        let last = t["messages"].as_array().unwrap().last().unwrap();
+        assert!(last["author"] == "john" && last["author_kind"] == "human" && last["body"] == "Yes, ship it.", "{last}");
+        assert_eq!(status(q), "answered");
+        assert_eq!(
+            db.scalar_i64("SELECT COUNT(*) FROM acks WHERE thread_id=:t AND state='pending'", &[(":t", &q)]).unwrap(),
+            Some(1),
+            "the asking agent owes an ack, as after a reply in the window"
+        );
+
+        let q2 = db.start_thread("question", "Never mind?", "builder", "agent", "Still needed?", None, None).unwrap();
+        let closed = api("close", json!({"thread_id": q2}));
+        assert!(closed["ok"] == true && closed["closed"] == true, "{closed}");
+        assert_eq!((status(q2), count(q2)), ("closed".to_string(), 1), "closed without an answer");
+
+        // a permission question: John's text is a note, and the rule is decided by approve / reject
+        let propose = |rule: &str| {
+            crate::tests::call(&db, &c, "propose_permission_rule", json!({"rule": rule, "reason": "tests", "author": "builder", "scope": "project", "project_dir": e.folder()}))
+        };
+        let settings = e.dir.path().join(".claude/settings.json");
+        let p = propose("Bash(cargo test:*)");
+        let (pid, ptid) = (p["id"].as_i64().unwrap(), p["thread_id"].as_i64().unwrap());
+        let noted = api("reply", json!({"thread_id": ptid, "body": "Why this one?"}));
+        assert!(noted["ok"] == true && noted["noted"] == true && noted["kind"] == "permission", "{noted}");
+        assert!(!settings.exists() && status(ptid) == "open", "a reply does not decide the rule");
+        assert!(api("permission_approve", json!({"thread_id": q}))["error"].as_str().unwrap().contains("not a permission question"));
+        let ok = api("permission_approve", json!({"thread_id": ptid}));
+        assert!(ok["ok"] == true && ok["proposal"]["status"] == "approved" && ok["proposal"]["id"] == pid, "{ok}");
+        assert!(std::fs::read_to_string(&settings).unwrap().contains("Bash(cargo test:*)"));
+        assert!(api("permission_reject", json!({"id": pid}))["error"].as_str().unwrap().contains("already approved"));
+
+        let p2 = propose("Bash(cargo fmt:*)");
+        let no = api("permission_reject", json!({"id": p2["id"]}));
+        assert!(no["ok"] == true && no["proposal"]["status"] == "rejected", "{no}");
+        assert!(!std::fs::read_to_string(&settings).unwrap().contains("cargo fmt"), "a rejected rule is not written");
+
+        assert!(api("answer", json!({}))["error"].as_str().unwrap().starts_with("unknown request"));
+        drop(e);
+    }
+
     #[test]
     fn a_command_in_a_packet_runs_from_the_page_shows_its_output_and_only_the_packets_own_commands_run() {
         let e = Env::new();
