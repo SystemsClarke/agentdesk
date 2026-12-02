@@ -30,17 +30,15 @@ pub fn err<T>(msg: impl Into<String>) -> Result<T> {
 }
 
 /// "Waiting on John": a question still open whose newest non-receipt message is not his. A packet has one more way in: it is his until
-/// he finishes it, so when his tick or note is the newest message and the agent has not answered within 30 minutes
-/// (`PACKET_GRACE_MINUTES`, written into the SQL below), it waits on him again. Without that, an open packet whose agent had gone left
-/// every list the moment he ticked one step, and never came back.
+/// he finishes it, so when his tick or note is the newest message and the agent has not answered within 30 minutes (the `30.0 / 1440.0`
+/// days below), it waits on him again. Without that, an open packet whose agent had gone left every list the moment he ticked one
+/// step, and never came back.
 pub const WAITING_SQL: &str = "(t.channel = 'question' AND t.status = 'open' AND (NOT (\
 COALESCE((SELECT m.author_kind FROM messages m WHERE m.thread_id = t.id \
  AND COALESCE(json_extract(m.meta, '$.kind'), '') NOT IN ('ack', 'ack-note', 'read-receipt') ORDER BY m.id DESC LIMIT 1), 'human') = 'human') \
  OR (COALESCE(CASE WHEN json_valid(t.meta) THEN json_extract(t.meta, '$.type') END, '') = 'packet' \
  AND julianday('now') - julianday((SELECT m.ts FROM messages m WHERE m.thread_id = t.id \
  AND COALESCE(json_extract(m.meta, '$.kind'), '') NOT IN ('ack', 'ack-note', 'read-receipt') ORDER BY m.id DESC LIMIT 1)) > 30.0 / 1440.0)))";
-/// How long a packet's agent has to answer John's tick or note before the packet is John's again. `WAITING_SQL` carries the same number.
-pub const PACKET_GRACE_MINUTES: i64 = 30;
 
 const FOLLOW_UP_WHERE: &str = "t.channel = 'question' AND f.author = t.opened_by AND f.author_kind <> 'human' \
  AND COALESCE(CASE WHEN json_valid(f.meta) THEN json_extract(f.meta,'$.kind') END,'') NOT IN ('ack','ack-note','read-receipt') \

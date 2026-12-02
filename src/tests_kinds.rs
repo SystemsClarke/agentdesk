@@ -201,8 +201,9 @@ fn ticking_a_step_keeps_the_packet_open_wakes_the_agent_and_updates_the_page() {
     kinds::step(&db, q, "run-1", true, None, None).unwrap();
     assert_eq!(db.open_questions(false).unwrap().len(), 0, "inside the grace period it is still the agent's turn");
     let last = db.scalar_i64("SELECT MAX(id) FROM messages WHERE thread_id=:t", &[(":t", &q)]).unwrap().unwrap();
-    let late = format!("-{} minutes", crate::db::PACKET_GRACE_MINUTES + 1);
-    db.exec("UPDATE messages SET ts = strftime('%Y-%m-%dT%H:%M:%S+00:00', 'now', :late) WHERE id=:id", &[(":late", &late), (":id", &last)]).unwrap();
+    db.exec("UPDATE messages SET ts = strftime('%Y-%m-%dT%H:%M:%S+00:00', 'now', '-29 minutes') WHERE id=:id", &[(":id", &last)]).unwrap();
+    assert_eq!(db.open_questions(false).unwrap().len(), 0, "29 minutes on, still the agent's turn");
+    db.exec("UPDATE messages SET ts = strftime('%Y-%m-%dT%H:%M:%S+00:00', 'now', '-31 minutes') WHERE id=:id", &[(":id", &last)]).unwrap();
     assert_eq!(db.open_questions(false).unwrap().len(), 1, "the agent has not answered: the open packet waits on John again");
     assert_eq!(db.get_thread(q).unwrap()["thread"]["waiting"], 1, "and its thread says so");
     call(&db, &c, "post_message", json!({"channel": "question", "subject": "x", "body": "Back: still reading.", "author": "builder", "thread_id": q}));
