@@ -50,6 +50,11 @@ jobs:
           name: parity-report-${{ matrix.os }}
           path: parity-report.json
           if-no-files-found: ignore
+      - name: The Python board server (board-mcp)
+        shell: bash
+        run: |
+          PY=python3; command -v python3 >/dev/null || PY=python
+          PYTHONIOENCODING=utf-8 $PY board-mcp/tests/test_board_server.py
       - name: Smoke test the MCP server
         shell: bash
         run: |
